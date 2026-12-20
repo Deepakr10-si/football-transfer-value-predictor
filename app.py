@@ -1,6 +1,8 @@
 import html as html_lib
 import re
 import unicodedata
+from datetime import date
+from pathlib import Path
 
 import altair as alt
 import duckdb
@@ -33,6 +35,22 @@ GOLD = "#F5B83D"
 BLUE = "#5BB0FF"
 CORAL = "#FF7A66"
 FIELD = "#0E2033"
+
+# Paths resolved from this file, so the app runs from any working directory.
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = BASE_DIR / "models" / "best_model.pkl"
+TRAINING_DATA_PATH = BASE_DIR / "dataset" / "training_data.csv"
+PLAYER_DB_PATH = BASE_DIR / "dataset" / "transfermarkt-datasets.duckdb"
+
+# Sub-positions present in the training data. A dropdown (instead of free
+# text) stops typos creating categories the model has never seen.
+SUB_POSITIONS = [
+    "Centre-Forward", "Second Striker", "Left Winger", "Right Winger",
+    "Attacking Midfield", "Central Midfield", "Defensive Midfield",
+    "Left Midfield", "Right Midfield",
+    "Centre-Back", "Left-Back", "Right-Back",
+    "Goalkeeper",
+]
 
 
 # =====================================================
@@ -292,6 +310,18 @@ def stat_row(label: str, v1: float, v2: float) -> str:
     """)
 
 
+def input_warnings(goals, assists, minutes, yellow_cards, red_cards):
+    """Sanity checks for impossible/unlikely stat combinations."""
+    warnings = []
+    if minutes == 0 and (goals or assists):
+        warnings.append("Goals/assists with 0 minutes played is impossible — check the minutes.")
+    if minutes and (goals + assists) / minutes * 90 > 3:
+        warnings.append("That is over 3 goal contributions per 90 minutes — double-check the stats.")
+    if red_cards > yellow_cards + 2:
+        warnings.append("Red cards look high compared with yellow cards — double-check.")
+    return warnings
+
+
 def show_chart(chart: alt.Chart, height: int = 300):
     styled = (
         chart.properties(height=height, background="transparent")
@@ -308,7 +338,7 @@ def show_chart(chart: alt.Chart, height: int = 300):
         )
         .configure_legend(labelColor=MUTED, titleColor=MUTED)
     )
-    st.altair_chart(styled, use_container_width=True, theme=None)
+    st.altair_chart(styled, width="stretch", theme=None)
 
 
 # =====================================================
@@ -316,20 +346,23 @@ def show_chart(chart: alt.Chart, height: int = 300):
 # =====================================================
 @st.cache_resource
 def load_model():
-    return joblib.load("models/best_model.pkl")
+    return joblib.load(MODEL_PATH)
 
 
 @st.cache_data
 def load_analytics_data():
-    return pd.read_csv("dataset/training_data.csv")
+    return pd.read_csv(
+        TRAINING_DATA_PATH,
+        usecols=[
+            "player_id", "player_name", "age", "position", "sub_position",
+            "valuation_date", "market_value_eur",
+        ],
+    )
 
 
 @st.cache_data
 def load_player_profiles():
-    connection = duckdb.connect(
-        "dataset/transfermarkt-datasets.duckdb",
-        read_only=True,
-    )
+    connection = duckdb.connect(str(PLAYER_DB_PATH), read_only=True)
     try:
         profiles = connection.execute("""
             SELECT player_id, name, image_url, current_club_name, last_season
@@ -349,7 +382,9 @@ def find_player_profile(player_name: str):
     """Exact match first, then every typed word must appear in the player's name.
     Players are sorted by most recent season, so active players win ties."""
     typed = plain_text(player_name)
-    if not typed:
+    if not typed or not PLAYER_DB_PATH.exists():
+        # The raw DuckDB file is optional and not in the repo; without it
+        # predictions still work, just without photo/club matching.
         return None
 
     profiles = load_player_profiles()
@@ -381,10 +416,7 @@ def find_player_profile(player_name: str):
 @st.cache_data
 def load_player_value_history(player_id: int):
     """Return a player's historical Transfermarkt valuation timeline."""
-    connection = duckdb.connect(
-        "dataset/transfermarkt-datasets.duckdb",
-        read_only=True,
-    )
+    connection = duckdb.connect(str(PLAYER_DB_PATH), read_only=True)
     try:
         history = connection.execute(
             """
@@ -409,7 +441,7 @@ def load_player_value_history(player_id: int):
 
 @st.cache_data
 def load_reference_values():
-    return load_analytics_data()["market_value_eur"].dropna().to_numpy()
+    return pd.read_csv(TRAINING_DATA_PATH, usecols=["market_value_eur"])["market_value_eur"].dropna().to_numpy()
 
 
 try:
@@ -514,7 +546,7 @@ with tab_predict:
 
         c1, c2 = st.columns(2)
         position = c1.selectbox("Position", ["Attack", "Midfield", "Defender", "Goalkeeper"])
-        sub_position = c2.text_input("Sub-position", "Centre-Forward")
+        sub_position = c2.selectbox("Sub-position", SUB_POSITIONS, help="Pick the closest match — this must match a position the model was trained on.")
 
         st.markdown("#### Form in the last 365 days")
         c1, c2, c3 = st.columns(3)
@@ -529,10 +561,12 @@ with tab_predict:
         st.write("")
         predict_button = st.form_submit_button(
             "Estimate market value",
-            use_container_width=True,
+            width="stretch",
         )
 
     if predict_button:
+        for warning in input_warnings(goals, assists, minutes, yellow_cards, red_cards):
+            st.warning(warning)
         if not player_name.strip():
             st.error("Enter a player name to continue.")
         else:
@@ -544,7 +578,7 @@ with tab_predict:
                 "minutes_last_365_days": minutes,
                 "yellow_cards_last_365_days": yellow_cards,
                 "red_cards_last_365_days": red_cards,
-                "valuation_year": 2026,
+                "valuation_year": date.today().year,
                 "position": position,
                 "sub_position": sub_position,
                 "foot": foot,
@@ -636,13 +670,14 @@ with tab_predict:
 
         if r.get("lookup_failed"):
             st.caption(
-                "Valuation worked, but the player database could not be read. "
-                "Check that dataset/transfermarkt-datasets.duckdb exists."
+                "Valuation worked, but the optional player database could not be read, "
+                "so photo/club matching is unavailable."
             )
         elif not profile:
             st.caption(
-                "No player with that name was found. Try the full name, "
-                "for example 'Erling Haaland'."
+                "No photo/club match shown. That happens when the optional local player "
+                "database is not installed, or the name does not match — try the full "
+                "name, for example 'Erling Haaland'. The valuation above is unaffected."
             )
 
         # Downloadable prediction summary
@@ -715,7 +750,7 @@ with tab_compare:
             position1 = st.selectbox(
                 "Position", ["Attack", "Midfield", "Defender", "Goalkeeper"], key="pos1"
             )
-            sub_position1 = st.text_input("Sub-position", "Centre-Forward", key="sub1")
+            sub_position1 = st.selectbox("Sub-position", SUB_POSITIONS, key="sub1")
             foot1 = st.selectbox("Preferred foot", ["right", "left", "both"], key="foot1")
             goals1 = st.number_input("Goals (last 365 days)", 0, 100, 30, key="g1")
             assists1 = st.number_input("Assists (last 365 days)", 0, 100, 17, key="as1")
@@ -734,7 +769,7 @@ with tab_compare:
             position2 = st.selectbox(
                 "Position", ["Attack", "Midfield", "Defender", "Goalkeeper"], key="pos2"
             )
-            sub_position2 = st.text_input("Sub-position", "Centre-Forward", key="sub2")
+            sub_position2 = st.selectbox("Sub-position", SUB_POSITIONS, key="sub2")
             foot2 = st.selectbox("Preferred foot", ["right", "left", "both"], key="foot2")
             goals2 = st.number_input("Goals (last 365 days)", 0, 100, 30, key="g2")
             assists2 = st.number_input("Assists (last 365 days)", 0, 100, 10, key="as2")
@@ -746,10 +781,16 @@ with tab_compare:
         st.write("")
         compare_button = st.form_submit_button(
             "Compare players",
-            use_container_width=True,
+            width="stretch",
         )
 
     if compare_button:
+        for label, stats in (
+            (name1, (goals1, assists1, minutes1, yellow1, red1)),
+            (name2, (goals2, assists2, minutes2, yellow2, red2)),
+        ):
+            for warning in input_warnings(*stats):
+                st.warning(f"{label.strip() or 'Player'}: {warning}")
         if not name1.strip() or not name2.strip():
             st.error("Enter both player names to compare.")
         else:
@@ -762,7 +803,7 @@ with tab_compare:
                     "minutes_last_365_days": minutes1,
                     "yellow_cards_last_365_days": yellow1,
                     "red_cards_last_365_days": red1,
-                    "valuation_year": 2026,
+                    "valuation_year": date.today().year,
                     "position": position1,
                     "sub_position": sub_position1,
                     "foot": foot1,
@@ -775,7 +816,7 @@ with tab_compare:
                     "minutes_last_365_days": minutes2,
                     "yellow_cards_last_365_days": yellow2,
                     "red_cards_last_365_days": red2,
-                    "valuation_year": 2026,
+                    "valuation_year": date.today().year,
                     "position": position2,
                     "sub_position": sub_position2,
                     "foot": foot2,
@@ -1205,7 +1246,7 @@ with tab_analytics:
                 leaderboard["market_value_eur"] = leaderboard["market_value_eur"].map(lambda x: f"€{x:,.0f}")
             if "valuation_date" in leaderboard.columns:
                 leaderboard["valuation_date"] = pd.to_datetime(leaderboard["valuation_date"]).dt.strftime("%d %b %Y")
-            st.dataframe(leaderboard, use_container_width=True, hide_index=True)
+            st.dataframe(leaderboard, width="stretch", hide_index=True)
 
             # Export the current filtered data
             st.download_button(

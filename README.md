@@ -67,6 +67,8 @@ Repository Structure
 football-transfer-value-predictor/
 │
 ├── app.py                         # Streamlit dashboard
+├── requirements.txt               # Pinned-compatible dependencies
+├── .streamlit/config.toml         # Dark theme matching the dashboard
 ├── .gitignore                     # Files excluded from Git
 │
 ├── dataset/
@@ -97,7 +99,7 @@ macOS / Linux:
 python3 -m venv venv
 source venv/bin/activate
 3. Install dependencies
-python -m pip install streamlit pandas numpy scikit-learn joblib duckdb altair
+python -m pip install -r requirements.txt
 4. Run the dashboard
 python -m streamlit run app.py
 Streamlit will print a local address in the terminal. Open that address in your browser to use the dashboard.

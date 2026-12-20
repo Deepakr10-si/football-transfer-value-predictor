@@ -1,0 +1,9 @@
+streamlit>=1.45
+pandas>=2.0
+numpy>=1.26
+# Model was trained/pickled with scikit-learn 1.9.1; newer versions warn
+# and can change unpickled estimator behaviour, so cap below 1.10.
+scikit-learn>=1.9,<1.10
+joblib>=1.4
+duckdb>=1.0
+altair>=5.0
